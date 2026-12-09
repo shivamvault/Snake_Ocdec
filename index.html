@@ -202,23 +202,24 @@
             <div id="mpPanel" class="mp-panel hidden">
               <div id="mpJoinCreate" class="mp-join-create">
                 <div class="mp-create-row">
-                  <button id="create1v1Btn" class="btn-primary">Create 1v1 Room</button>
+                  <button id="create1v1Btn" class="btn-primary">Create Room (Max 10)</button>
                 </div>
                 <div class="mp-join-row">
                   <input id="roomCodeInput" type="text" maxlength="6" placeholder="Enter 6-char code" autocomplete="off" />
                   <button id="joinRoomBtn" class="btn-primary-sm">Join</button>
                 </div>
-                <p id="mpError" class="mp-error hidden"></p>
               </div>
+              <p id="mpError" class="mp-error hidden"></p>
 
               <div id="mpLobby" class="mp-lobby hidden">
                 <div class="mp-code-bar">
                   <div>
-                    <span class="mp-code-label" id="mpModeBadge">1v1 Room</span>
+                    <span class="mp-code-label" id="mpModeBadge">Room</span>
                     <strong id="mpCodeVal" class="mp-code-val">------</strong>
                   </div>
                   <button id="copyCodeBtn" class="btn-secondary">Copy Code</button>
                 </div>
+                <p id="mpRulesNote" class="mp-rules-note">Strict Rules: 2–10 players · All must be Ready · No pause/restart · Eliminated = paused &amp; live scorecards shown to all</p>
                 <div id="mpPlayersList" class="mp-players-list"></div>
                 <div class="mp-lobby-actions">
                   <button id="mpReadyBtn" class="btn-secondary">Ready</button>

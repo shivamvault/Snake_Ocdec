@@ -835,7 +835,15 @@
     lastFrameTime = performance.now();
   }
 
+  function isInActiveMpMatch() {
+    return Boolean(activeRoom && activeRoom.status === "playing");
+  }
+
   function togglePause() {
+    if (isInActiveMpMatch()) {
+      toast = { text: "Pause disabled in Room Match", life: 1500 };
+      return;
+    }
     if (state === "PLAYING") {
       state = "PAUSED";
       overlayBadge.textContent = "Paused";
@@ -874,9 +882,9 @@
 
     if (activeRoom) {
       sendRoomUpdate(false);
-      overlayBadge.textContent = "Eliminated";
-      overlayTitle.textContent = "Waiting for room...";
-      overlayDesc.textContent = "Other players are still slithering. Standings will appear when the match ends.";
+      overlayBadge.textContent = "You Got Out";
+      overlayTitle.textContent = `Score: ${score}`;
+      overlayDesc.textContent = "Game paused. Live room scorecards below — match ends when 1 player remains.";
       profileStrip.classList.add("hidden");
       finalStats.classList.remove("hidden");
       finalScore.textContent = score;
@@ -890,6 +898,7 @@
       legendGrid.classList.add("hidden");
       startBtn.classList.add("hidden");
       backToMenuBtn.classList.add("hidden");
+      renderRoomLobby();
       overlay.classList.add("visible");
       return;
     }
@@ -1510,12 +1519,12 @@
     else if (key === "arrowleft" || key === "a") queueDirection(-1, 0);
     else if (key === "arrowright" || key === "d") queueDirection(1, 0);
     else if (key === " ") {
-      if (state === "MENU" || state === "GAMEOVER") startRun();
-      else triggerPhase();
+      if ((state === "MENU" || state === "GAMEOVER") && !activeRoom) startRun();
+      else if (state === "PLAYING") triggerPhase();
     } else if (key === "p" || key === "escape") {
-      if (state === "PLAYING" || state === "PAUSED") togglePause();
+      if ((state === "PLAYING" || state === "PAUSED") && !isInActiveMpMatch()) togglePause();
     } else if (key === "r") {
-      if (state === "PLAYING" || state === "PAUSED" || state === "GAMEOVER") startRun();
+      if ((state === "PLAYING" || state === "PAUSED" || state === "GAMEOVER") && !activeRoom) startRun();
     } else if (key === "l") {
       if (state === "LEADERBOARD") backToMenuBtn.click();
       else showLeaderboard();
@@ -1690,10 +1699,21 @@
     }
     if (room.serverTime) lastAppliedServerTime = room.serverTime;
 
+    const prevPlayers = activeRoom ? activeRoom.players || [] : [];
+    const prevAliveMap = new Map(prevPlayers.map((p) => [p.uid, p.alive]));
     activeRoom = room;
     syncRightPanelVisibility();
     renderRoomLobby();
     renderLiveRoomBar();
+
+    if (room.status === "playing" && state === "PLAYING") {
+      for (const p of room.players || []) {
+        if (p.uid !== playerUid && prevAliveMap.get(p.uid) === true && p.alive === false) {
+          toast = { text: `${p.name} got out! (${p.score} pts)`, life: 2200 };
+          break;
+        }
+      }
+    }
 
     if (room.status === "playing" && room.matchId !== lastMatchIdStarted) {
       lastMatchIdStarted = room.matchId;
@@ -1701,6 +1721,10 @@
       lastSyncSentAt = 0;
       selectedDiff = DIFFICULTIES[room.diff] ? room.diff : selectedDiff;
       selectedMode = MODES[room.mode] ? room.mode : selectedMode;
+      if ([18, 24, 30].includes(Number(room.boardSize))) {
+        GRID_SIZE = Number(room.boardSize);
+        CELL = LOGICAL_SIZE / GRID_SIZE;
+      }
       liveRoomBar.classList.remove("hidden");
       startRun();
     } else if (
@@ -1721,11 +1745,9 @@
       syncStreakUI();
 
       state = "MULTIPLAYER";
-      overlayBadge.textContent = meWon ? "Victory!" : "1v1 Complete";
+      overlayBadge.textContent = meWon ? "Victory!" : "Match Complete";
       overlayTitle.textContent = `${room.winnerName} Wins!`;
-      overlayDesc.textContent = (room.rankings || [])
-        .map((r) => `#${r.rank} ${r.name}: ${r.score} pts`)
-        .join("  ·  ");
+      overlayDesc.textContent = "Match paused — final room scorecards below.";
       profileStrip.classList.add("hidden");
       finalStats.classList.add("hidden");
       saveScoreBox.classList.add("hidden");
@@ -1795,6 +1817,7 @@
         mpError.classList.remove("hidden");
         return null;
       }
+      mpError.classList.add("hidden");
       applyRoomState(data);
       return data;
     } catch (_) {
@@ -1835,18 +1858,34 @@
     } catch (_) {}
   }
 
+  function sortRoomPlayers(players) {
+    return [...(players || [])].sort((a, b) => {
+      if (a.alive !== b.alive) return a.alive ? -1 : 1;
+      if ((b.score || 0) !== (a.score || 0)) return (b.score || 0) - (a.score || 0);
+      if ((b.length || 4) !== (a.length || 4)) return (b.length || 4) - (a.length || 4);
+      return (b.combo || 1) - (a.combo || 1);
+    });
+  }
+
   function renderLiveRoomBar() {
     if (!activeRoom || activeRoom.status !== "playing") {
       liveRoomBar.classList.add("hidden");
       return;
     }
     liveRoomBar.classList.remove("hidden");
-    liveRoomBar.innerHTML = activeRoom.players
+    const sorted = sortRoomPlayers(activeRoom.players);
+    liveRoomBar.innerHTML = sorted
       .map(
-        (p) => `
+        (p, idx) => `
       <div class="live-player-chip ${p.uid === playerUid ? "me" : ""} ${p.alive ? "" : "dead"}">
-        <span class="lp-name">${escapeHtml(p.name)}${p.alive ? "" : " (KO)"}</span>
-        <span class="lp-score">${p.score} <small style="opacity:.65;font-weight:500">(${p.length})</small></span>
+        <div class="lp-top">
+          <span class="lp-name">#${idx + 1} ${escapeHtml(p.name)}</span>
+          <span class="lp-score">${p.score}</span>
+        </div>
+        <div class="lp-meta">
+          <span>Len ${p.length || 4} · ${p.combo || 1}x</span>
+          <span>${p.alive ? "LIVE" : "OUT"}</span>
+        </div>
       </div>`
       )
       .join("");
@@ -1854,42 +1893,78 @@
 
   function renderRoomLobby() {
     if (!activeRoom) return;
-    mpError.classList.add("hidden");
     mpJoinCreate.classList.add("hidden");
     mpLobby.classList.remove("hidden");
     const diffLabel = DIFFICULTIES[activeRoom.diff]?.label || activeRoom.diff || "Standard";
     const modeLabel = MODES[activeRoom.mode]?.label || activeRoom.mode || "Rift";
-    mpModeBadge.textContent = `1v1 · ${modeLabel} · ${diffLabel} · ${activeRoom.players.length}/2`;
+    const maxP = activeRoom.maxPlayers || 10;
+    const sizeLabel = activeRoom.boardSize ? `${activeRoom.boardSize}×${activeRoom.boardSize}` : "24×24";
+    mpModeBadge.textContent = `Room · ${modeLabel} · ${diffLabel} · ${sizeLabel} · ${activeRoom.players.length}/${maxP}`;
     mpCodeVal.textContent = activeRoom.code;
 
     const isHost = activeRoom.hostUid === playerUid;
     const isPlaying = activeRoom.status === "playing";
     const isFinished = activeRoom.status === "finished";
     const me = activeRoom.players.find((p) => p.uid === playerUid);
+    const allReady = activeRoom.players.every((p) => p.uid === activeRoom.hostUid || p.ready);
 
     mpReadyBtn.textContent = me && me.ready ? "Unready" : "Ready";
     mpReadyBtn.classList.toggle("hidden", isHost || isPlaying || isFinished);
 
     mpStartBtn.classList.toggle("hidden", !isHost || isPlaying);
-    mpStartBtn.disabled = activeRoom.players.length < 2;
-    if (activeRoom.players.length < 2) {
-      mpStartBtn.textContent = "Waiting for opponent...";
-    } else if (isFinished) {
-      mpStartBtn.textContent = "Rematch 1v1";
+    if (isFinished) {
+      mpStartBtn.disabled = false;
+      mpStartBtn.textContent = "Rematch (Lobby)";
+    } else if (activeRoom.players.length < 2) {
+      mpStartBtn.disabled = true;
+      mpStartBtn.textContent = "Need 2+ Players";
+    } else if (!allReady) {
+      mpStartBtn.disabled = true;
+      mpStartBtn.textContent = "Waiting for Ready...";
     } else {
-      mpStartBtn.textContent = "Start 1v1";
+      mpStartBtn.disabled = false;
+      mpStartBtn.textContent = `Start Match (${activeRoom.players.length})`;
     }
 
-    mpPlayersList.innerHTML = activeRoom.players
-      .map(
-        (p) => `
-      <div class="mp-player-row">
-        <span>${escapeHtml(p.name)}${p.uid === activeRoom.hostUid ? " (Host)" : ""}${p.winStreak ? ` · ${p.winStreak}W` : ""}</span>
-        <span class="mp-status ${p.ready ? "ready" : ""}">${
-          isPlaying ? (p.alive ? `${p.score} pts` : "KO") : p.ready ? "Ready" : "Waiting"
-        }</span>
-      </div>`
-      )
+    const list = isPlaying || isFinished ? sortRoomPlayers(activeRoom.players) : activeRoom.players;
+    mpPlayersList.innerHTML = list
+      .map((p, idx) => {
+        const isMe = p.uid === playerUid;
+        const statusText = isPlaying
+          ? p.alive
+            ? "ALIVE"
+            : "OUT"
+          : isFinished
+          ? idx === 0
+            ? "WINNER"
+            : p.alive
+            ? "SURVIVED"
+            : "OUT"
+          : p.ready
+          ? "READY"
+          : "WAITING";
+        const statusCls =
+          statusText === "READY" || statusText === "ALIVE" || statusText === "WINNER"
+            ? "ready"
+            : statusText === "OUT"
+            ? "out"
+            : "";
+        const statsHtml =
+          isPlaying || isFinished
+            ? `<span class="mp-scorecard-stats">${p.score} pts · L${p.length || 4} · ${p.combo || 1}x</span>`
+            : "";
+        const rankHtml = isPlaying || isFinished ? `<span class="mp-rank">#${idx + 1}</span>` : "";
+        return `
+      <div class="mp-player-row ${isMe ? "me" : ""} ${!p.alive && (isPlaying || isFinished) ? "dead" : ""}">
+        <span class="mp-player-main">${rankHtml}${escapeHtml(p.name)}${
+          p.uid === activeRoom.hostUid ? " (Host)" : ""
+        }${p.winStreak ? ` · ${p.winStreak}W` : ""}</span>
+        <span class="mp-scorecard-right">
+          ${statsHtml}
+          <span class="mp-status ${statusCls}">${statusText}</span>
+        </span>
+      </div>`;
+      })
       .join("");
   }
 
@@ -1914,7 +1989,7 @@
   create1v1Btn.addEventListener("click", async () => {
     sfx.init();
     sfx.click();
-    const room = await roomApi({ action: "create", diff: selectedDiff, mode: selectedMode });
+    const room = await roomApi({ action: "create", diff: selectedDiff, mode: selectedMode, boardSize: GRID_SIZE });
     if (room) startRoomPolling();
   });
 
@@ -1977,8 +2052,9 @@
     try {
       if (activeRoom.status === "finished") {
         await roomApi({ action: "rematch", code: activeRoom.code });
+      } else {
+        await roomApi({ action: "start", code: activeRoom.code });
       }
-      await roomApi({ action: "start", code: activeRoom.code });
     } finally {
       if (activeRoom) renderRoomLobby();
     }
@@ -2090,7 +2166,7 @@
     sfx.init();
     sfx.click();
     showMultiplayer();
-    const room = await roomApi({ action: "create", diff: selectedDiff, mode: selectedMode });
+    const room = await roomApi({ action: "create", diff: selectedDiff, mode: selectedMode, boardSize: GRID_SIZE });
     if (room) {
       await sendChatText(`Challenged anyone to a 1v1!`, {
         forceGlobal: true,
