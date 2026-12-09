@@ -810,7 +810,7 @@
     state = "MULTIPLAYER";
     overlayBadge.textContent = "Real-Time";
     overlayTitle.textContent = "Online Rooms";
-    overlayDesc.textContent = "Play 1v1 or a 4-player group match with a shared room code.";
+    overlayDesc.textContent = "Play a real-time 1v1 match with a shared room code.";
     profileStrip.classList.remove("hidden");
     finalStats.classList.add("hidden");
     saveScoreBox.classList.add("hidden");
@@ -1661,9 +1661,12 @@
   // --- 1v1 Real-Time Room Client (Vercel Serverless Polling) ---
   let activeRoom = null;
   let roomPollTimer = null;
+  let roomPollInFlight = false;
   let lastMatchIdStarted = 0;
   let lastMatchIdFinished = 0;
   let lastSyncSentAt = 0;
+  let lastAppliedServerTime = 0;
+  let syncSeq = 0;
 
   function syncRightPanelVisibility() {
     const inRoom = Boolean(activeRoom);
@@ -1674,7 +1677,19 @@
 
   function applyRoomState(room) {
     if (!room) return;
-    const prevStatus = activeRoom ? activeRoom.status : null;
+    if (activeRoom && room.code === activeRoom.code) {
+      if ((room.matchId || 0) < (activeRoom.matchId || 0)) return;
+      if (
+        (room.matchId || 0) === (activeRoom.matchId || 0) &&
+        room.serverTime &&
+        lastAppliedServerTime &&
+        room.serverTime < lastAppliedServerTime
+      ) {
+        return;
+      }
+    }
+    if (room.serverTime) lastAppliedServerTime = room.serverTime;
+
     activeRoom = room;
     syncRightPanelVisibility();
     renderRoomLobby();
@@ -1682,11 +1697,18 @@
 
     if (room.status === "playing" && room.matchId !== lastMatchIdStarted) {
       lastMatchIdStarted = room.matchId;
+      syncSeq = 0;
+      lastSyncSentAt = 0;
       selectedDiff = DIFFICULTIES[room.diff] ? room.diff : selectedDiff;
       selectedMode = MODES[room.mode] ? room.mode : selectedMode;
       liveRoomBar.classList.remove("hidden");
       startRun();
-    } else if (room.status === "finished" && room.matchId !== lastMatchIdFinished && prevStatus === "playing") {
+    } else if (
+      room.status === "finished" &&
+      room.matchId > 0 &&
+      room.matchId !== lastMatchIdFinished &&
+      lastMatchIdStarted === room.matchId
+    ) {
       lastMatchIdFinished = room.matchId;
       const meWon = room.winnerUid === playerUid;
       if (meWon) {
@@ -1719,23 +1741,38 @@
     }
   }
 
-  function startRoomPolling() {
+  function scheduleNextRoomPoll() {
     stopRoomPolling();
-    roomPollTimer = setInterval(async () => {
+    if (!activeRoom || !IS_HTTP) return;
+    const delay = activeRoom.status === "playing" ? 180 : 450;
+    roomPollTimer = setTimeout(async () => {
       if (!activeRoom || !IS_HTTP) return;
-      try {
-        const res = await fetch(`/api/room?code=${encodeURIComponent(activeRoom.code)}`);
-        if (res.ok) {
-          const room = await res.json();
-          applyRoomState(room);
+      if (!roomPollInFlight) {
+        roomPollInFlight = true;
+        try {
+          const res = await fetch(`/api/room?code=${encodeURIComponent(activeRoom.code)}`, {
+            cache: "no-store",
+          });
+          if (res.ok) {
+            const room = await res.json();
+            applyRoomState(room);
+          }
+        } catch (_) {
+        } finally {
+          roomPollInFlight = false;
         }
-      } catch (_) {}
-    }, 500);
+      }
+      if (activeRoom) scheduleNextRoomPoll();
+    }, delay);
+  }
+
+  function startRoomPolling() {
+    scheduleNextRoomPoll();
   }
 
   function stopRoomPolling() {
     if (roomPollTimer) {
-      clearInterval(roomPollTimer);
+      clearTimeout(roomPollTimer);
       roomPollTimer = null;
     }
   }
@@ -1767,12 +1804,35 @@
     }
   }
 
-  function sendRoomUpdate(alive) {
-    if (!activeRoom || !IS_HTTP) return;
+  async function sendRoomUpdate(alive) {
+    if (!activeRoom || !IS_HTTP || activeRoom.status !== "playing") return;
     const now = performance.now();
-    if (alive && now - lastSyncSentAt < 650) return;
+    if (alive && now - lastSyncSentAt < 180) return;
     lastSyncSentAt = now;
-    roomApi({ action: "update", code: activeRoom.code, score, length: snake.length, combo, alive });
+    syncSeq += 1;
+    const payload = {
+      action: "update",
+      code: activeRoom.code,
+      matchId: activeRoom.matchId,
+      seq: syncSeq,
+      score,
+      length: snake.length,
+      combo,
+      alive,
+      uid: playerUid,
+      name: getActiveName(),
+    };
+    try {
+      const res = await fetch("/api/room", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        applyRoomState(data);
+      }
+    } catch (_) {}
   }
 
   function renderLiveRoomBar() {
@@ -1786,7 +1846,7 @@
         (p) => `
       <div class="live-player-chip ${p.uid === playerUid ? "me" : ""} ${p.alive ? "" : "dead"}">
         <span class="lp-name">${escapeHtml(p.name)}${p.alive ? "" : " (KO)"}</span>
-        <span class="lp-score">${p.score}</span>
+        <span class="lp-score">${p.score} <small style="opacity:.65;font-weight:500">(${p.length})</small></span>
       </div>`
       )
       .join("");
@@ -1797,23 +1857,37 @@
     mpError.classList.add("hidden");
     mpJoinCreate.classList.add("hidden");
     mpLobby.classList.remove("hidden");
-    mpModeBadge.textContent = `1v1 · ${activeRoom.players.length}/2`;
+    const diffLabel = DIFFICULTIES[activeRoom.diff]?.label || activeRoom.diff || "Standard";
+    const modeLabel = MODES[activeRoom.mode]?.label || activeRoom.mode || "Rift";
+    mpModeBadge.textContent = `1v1 · ${modeLabel} · ${diffLabel} · ${activeRoom.players.length}/2`;
     mpCodeVal.textContent = activeRoom.code;
 
     const isHost = activeRoom.hostUid === playerUid;
+    const isPlaying = activeRoom.status === "playing";
+    const isFinished = activeRoom.status === "finished";
     const me = activeRoom.players.find((p) => p.uid === playerUid);
+
     mpReadyBtn.textContent = me && me.ready ? "Unready" : "Ready";
-    mpReadyBtn.classList.toggle("hidden", isHost);
-    mpStartBtn.classList.toggle("hidden", !isHost);
+    mpReadyBtn.classList.toggle("hidden", isHost || isPlaying || isFinished);
+
+    mpStartBtn.classList.toggle("hidden", !isHost || isPlaying);
     mpStartBtn.disabled = activeRoom.players.length < 2;
-    mpStartBtn.textContent = activeRoom.players.length < 2 ? "Waiting for opponent..." : "Start 1v1";
+    if (activeRoom.players.length < 2) {
+      mpStartBtn.textContent = "Waiting for opponent...";
+    } else if (isFinished) {
+      mpStartBtn.textContent = "Rematch 1v1";
+    } else {
+      mpStartBtn.textContent = "Start 1v1";
+    }
 
     mpPlayersList.innerHTML = activeRoom.players
       .map(
         (p) => `
       <div class="mp-player-row">
         <span>${escapeHtml(p.name)}${p.uid === activeRoom.hostUid ? " (Host)" : ""}${p.winStreak ? ` · ${p.winStreak}W` : ""}</span>
-        <span class="mp-status ${p.ready ? "ready" : ""}">${p.ready ? "Ready" : "Waiting"}</span>
+        <span class="mp-status ${p.ready ? "ready" : ""}">${
+          isPlaying ? (p.alive ? `${p.score} pts` : "KO") : p.ready ? "Ready" : "Waiting"
+        }</span>
       </div>`
       )
       .join("");
@@ -1867,22 +1941,50 @@
   mpReadyBtn.addEventListener("click", () => {
     if (activeRoom) roomApi({ action: "ready", code: activeRoom.code });
   });
-  mpStartBtn.addEventListener("click", async () => {
-    if (!activeRoom) return;
-    if (activeRoom.status === "finished") {
-      await roomApi({ action: "rematch", code: activeRoom.code });
+  async function leaveActiveRoom() {
+    if (activeRoom) {
+      const code = activeRoom.code;
+      stopRoomPolling();
+      activeRoom = null;
+      lastMatchIdStarted = 0;
+      lastMatchIdFinished = 0;
+      lastAppliedServerTime = 0;
+      syncSeq = 0;
+      syncRightPanelVisibility();
+      liveRoomBar.classList.add("hidden");
+      mpJoinCreate.classList.remove("hidden");
+      mpLobby.classList.add("hidden");
+      fetchChat();
+      try {
+        await fetch("/api/room", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "leave", code, uid: playerUid, name: getActiveName() }),
+        });
+      } catch (_) {}
+      return;
     }
-    await roomApi({ action: "start", code: activeRoom.code });
-  });
-  mpLeaveBtn.addEventListener("click", async () => {
-    if (activeRoom) await roomApi({ action: "leave", code: activeRoom.code });
     stopRoomPolling();
-    activeRoom = null;
     syncRightPanelVisibility();
     liveRoomBar.classList.add("hidden");
     mpJoinCreate.classList.remove("hidden");
     mpLobby.classList.add("hidden");
-    fetchChat();
+  }
+
+  mpStartBtn.addEventListener("click", async () => {
+    if (!activeRoom || mpStartBtn.disabled) return;
+    mpStartBtn.disabled = true;
+    try {
+      if (activeRoom.status === "finished") {
+        await roomApi({ action: "rematch", code: activeRoom.code });
+      }
+      await roomApi({ action: "start", code: activeRoom.code });
+    } finally {
+      if (activeRoom) renderRoomLobby();
+    }
+  });
+  mpLeaveBtn.addEventListener("click", async () => {
+    await leaveActiveRoom();
   });
 
   // --- Live Chat (Global when idle, 1v1 Room when in a room) ---
@@ -1942,7 +2044,7 @@
       return;
     }
     try {
-      const res = await fetch(`/api/chat?room=${encodeURIComponent(roomChannel)}`);
+      const res = await fetch(`/api/chat?room=${encodeURIComponent(roomChannel)}`, { cache: "no-store" });
       if (res.ok) {
         const msgs = await res.json();
         renderChat(msgs);
@@ -2067,13 +2169,16 @@
     else showLeaderboard();
   });
 
-  backToMenuBtn.addEventListener("click", () => {
+  backToMenuBtn.addEventListener("click", async () => {
     sfx.init();
     sfx.click();
     if (state === "LEADERBOARD" && prevStateBeforeLb === "PAUSED") {
       state = "PLAYING";
       togglePause();
     } else {
+      if (state === "MULTIPLAYER" && activeRoom) {
+        await leaveActiveRoom();
+      }
       showMenu();
     }
   });

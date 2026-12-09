@@ -10,8 +10,53 @@ function genCode() {
   return code;
 }
 
+function playerLiveKey(code, uid) {
+  return `serpent:room:${code}:p:${uid}`;
+}
+
+async function hydratePlayers(room) {
+  const updatedPlayers = await Promise.all(
+    room.players.map(async (p) => {
+      const live = await getJSON(playerLiveKey(room.code, p.uid));
+      if (live && live.matchId === room.matchId) {
+        return {
+          ...p,
+          score: live.score,
+          length: live.length,
+          combo: live.combo,
+          alive: live.alive,
+          seq: live.seq || 0,
+        };
+      }
+      return p;
+    })
+  );
+  room.players = updatedPlayers;
+  return room;
+}
+
+async function resetPlayerLiveStates(room) {
+  await Promise.all(
+    room.players.map((p) =>
+      setJSON(
+        playerLiveKey(room.code, p.uid),
+        {
+          matchId: room.matchId,
+          score: 0,
+          length: 4,
+          combo: 1,
+          alive: true,
+          seq: 0,
+        },
+        ROOM_TTL_SEC
+      )
+    )
+  );
+}
+
 async function finishMatchIfReady(room) {
-  if (room.status !== "playing") return;
+  if (room.status !== "playing") return false;
+  await hydratePlayers(room);
   const alivePlayers = room.players.filter((p) => p.alive);
   if (alivePlayers.length <= 1) {
     room.status = "finished";
@@ -59,7 +104,9 @@ async function finishMatchIfReady(room) {
       p.ready = false;
       await setJSON(profKey, prof);
     }
+    return true;
   }
+  return false;
 }
 
 module.exports = async (req, res) => {
@@ -72,6 +119,10 @@ module.exports = async (req, res) => {
       res.status(404).json({ error: "Room not found." });
       return;
     }
+    if (room.status === "playing") {
+      await hydratePlayers(room);
+    }
+    room.serverTime = Date.now();
     res.status(200).json(room);
     return;
   }
@@ -114,6 +165,7 @@ module.exports = async (req, res) => {
           winStreak: prof.winStreak || 0,
         },
       ],
+      serverTime: Date.now(),
     };
     await setJSON(`serpent:room:${code}`, room, ROOM_TTL_SEC);
     res.status(200).json(room);
@@ -153,6 +205,7 @@ module.exports = async (req, res) => {
     } else {
       existing.name = name;
     }
+    room.serverTime = Date.now();
     await setJSON(roomKey, room, ROOM_TTL_SEC);
     res.status(200).json(room);
     return;
@@ -165,9 +218,17 @@ module.exports = async (req, res) => {
   }
 
   if (action === "ready") {
-    if (room.status === "lobby") player.ready = !player.ready;
-  } else if (action === "start") {
-    if (room.hostUid === uid && room.players.length === 2) {
+    if (room.status === "lobby") {
+      player.ready = !player.ready;
+      room.serverTime = Date.now();
+      await setJSON(roomKey, room, ROOM_TTL_SEC);
+    }
+    res.status(200).json(room);
+    return;
+  }
+
+  if (action === "start") {
+    if (room.hostUid === uid && room.players.length === 2 && room.status !== "playing") {
       room.status = "playing";
       room.matchId = (room.matchId || 0) + 1;
       room.winnerUid = null;
@@ -179,16 +240,52 @@ module.exports = async (req, res) => {
         p.combo = 1;
         p.alive = true;
       }
+      await resetPlayerLiveStates(room);
+      room.serverTime = Date.now();
+      await setJSON(roomKey, room, ROOM_TTL_SEC);
     }
-  } else if (action === "update") {
+    res.status(200).json(room);
+    return;
+  }
+
+  if (action === "update") {
     if (room.status === "playing") {
-      player.score = Math.max(0, Math.floor(Number(data.score) || 0));
-      player.length = Math.max(4, Math.floor(Number(data.length) || 4));
-      player.combo = Math.max(1, Math.floor(Number(data.combo) || 1));
-      if (data.alive === false) player.alive = false;
-      await finishMatchIfReady(room);
+      const reqMatchId = Number(data.matchId || 0);
+      if (reqMatchId && reqMatchId !== room.matchId) {
+        room.serverTime = Date.now();
+        res.status(200).json(room);
+        return;
+      }
+      const seq = Math.max(0, Math.floor(Number(data.seq) || 0));
+      const pKey = playerLiveKey(code, uid);
+      const prevLive = await getJSON(pKey);
+      if (!prevLive || prevLive.matchId !== room.matchId || seq >= (prevLive.seq || 0)) {
+        const nextLive = {
+          matchId: room.matchId,
+          score: Math.max(0, Math.floor(Number(data.score) || 0)),
+          length: Math.max(4, Math.floor(Number(data.length) || 4)),
+          combo: Math.max(1, Math.floor(Number(data.combo) || 1)),
+          alive: data.alive === false ? false : prevLive && prevLive.matchId === room.matchId ? prevLive.alive : true,
+          seq,
+        };
+        await setJSON(pKey, nextLive, ROOM_TTL_SEC);
+      }
+
+      await hydratePlayers(room);
+      if (data.alive === false) {
+        const finished = await finishMatchIfReady(room);
+        if (finished) {
+          room.serverTime = Date.now();
+          await setJSON(roomKey, room, ROOM_TTL_SEC);
+        }
+      }
     }
-  } else if (action === "rematch") {
+    room.serverTime = Date.now();
+    res.status(200).json(room);
+    return;
+  }
+
+  if (action === "rematch") {
     room.status = "lobby";
     for (const p of room.players) {
       p.ready = p.uid === room.hostUid;
@@ -197,14 +294,28 @@ module.exports = async (req, res) => {
       p.combo = 1;
       p.alive = true;
     }
-  } else if (action === "leave") {
+    await resetPlayerLiveStates(room);
+    room.serverTime = Date.now();
+    await setJSON(roomKey, room, ROOM_TTL_SEC);
+    res.status(200).json(room);
+    return;
+  }
+
+  if (action === "leave") {
     room.players = room.players.filter((p) => p.uid !== uid);
     if (room.players.length > 0 && room.hostUid === uid) {
       room.hostUid = room.players[0].uid;
+      room.players[0].ready = true;
     }
-    if (room.status === "playing") await finishMatchIfReady(room);
+    if (room.status === "playing") {
+      await finishMatchIfReady(room);
+    }
+    room.serverTime = Date.now();
+    await setJSON(roomKey, room, ROOM_TTL_SEC);
+    res.status(200).json(room);
+    return;
   }
 
-  await setJSON(roomKey, room, ROOM_TTL_SEC);
+  room.serverTime = Date.now();
   res.status(200).json(room);
 };
